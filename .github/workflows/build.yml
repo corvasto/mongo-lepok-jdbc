@@ -1,0 +1,82 @@
+name: Build & Test JDBC Driver
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches pom.xml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          POM_VERSION=$(python3 -c "import xml.etree.ElementTree as ET; root = ET.parse('pom.xml').getroot(); ns = {'m': 'http://maven.apache.org/POM/4.0.0'}; print(root.find('m:version', ns).text.strip())")
+          if [ "$TAG_VERSION" != "$POM_VERSION" ]; then
+            echo "Error: Git tag ($GITHUB_REF_NAME) does not match pom.xml version ($POM_VERSION)"
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Build and run tests
+        run: mvn -B clean package
+
+      - name: Upload shaded JDBC JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: mongo-lepok-jdbc
+          path: target/mongo-lepok-jdbc-*.jar
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download shaded JDBC JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: mongo-lepok-jdbc
+          path: dist
+
+      - name: Generate SHA-256 checksum
+        working-directory: dist
+        run: |
+          for f in mongo-lepok-jdbc-*.jar; do
+            sha256sum "$f" > "$f.sha256"
+          done
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/mongo-lepok-jdbc-*.jar
+
+      - name: Publish GitHub Release on tag
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mongo-lepok-jdbc-*.jar
+            dist/mongo-lepok-jdbc-*.jar.sha256
+          generate_release_notes: true
