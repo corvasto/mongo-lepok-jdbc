@@ -9,6 +9,7 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.CountOptions;
 import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.Projections;
 import com.mongodb.client.model.Sorts;
 import com.mongodb.client.model.Updates;
 import com.mongodb.client.result.DeleteResult;
@@ -107,7 +108,7 @@ public class SqlTranslator {
         }
         Statement parsed;
         try {
-            parsed = CCJSqlParserUtil.parse(sql);
+            parsed = CCJSqlParserUtil.parse(normalizeArrayBracketPaths(sql));
         } catch (Exception e) {
             throw new SQLException("Failed to parse SQL: " + e.getMessage(), e);
         }
@@ -195,6 +196,7 @@ public class SqlTranslator {
                     throw new SQLException("COUNT(DISTINCT ...) requires a column argument");
                 }
                 String colField = extractFieldName(countFn.getParameters().get(0), tableName, aliasName);
+                rejectNumericArrayIndex(colField, "COUNT(DISTINCT)");
                 Bson distinctFilter = (filter instanceof Document d && d.isEmpty())
                         ? Filters.ne(colField, null)
                         : Filters.and(filter, Filters.ne(colField, null));
@@ -247,6 +249,11 @@ public class SqlTranslator {
         if (!limitOffset.isZeroLimit()) {
             FindIterable<Document> find = coll.find(filter);
 
+            Bson projection = buildSafeProjection(ps.getSelectItems(), tableName, aliasName);
+            if (projection != null) {
+                find = find.projection(projection);
+            }
+
             if (ps.getOrderByElements() != null && !ps.getOrderByElements().isEmpty()) {
                 List<Bson> sorts = new ArrayList<>();
                 for (OrderByElement ob : ps.getOrderByElements()) {
@@ -297,6 +304,7 @@ public class SqlTranslator {
             int gIdx = 0;
             for (SelectItem<?> item : items) {
                 String field = extractFieldName(item.getExpression(), tableName, aliasName);
+                rejectNumericArrayIndex(field, "SELECT DISTINCT");
                 if (!groupKeyMap.containsKey(field)) {
                     String gKey = "g" + gIdx++;
                     idDoc.append(gKey, "$" + field);
@@ -311,6 +319,7 @@ public class SqlTranslator {
                 int gIdx = 0;
                 for (Expression expr : groupBy.getGroupByExpressions()) {
                     String field = extractFieldName(expr, tableName, aliasName);
+                    rejectNumericArrayIndex(field, "GROUP BY");
                     if (!groupKeyMap.containsKey(field)) {
                         String gKey = "g" + gIdx++;
                         idDoc.append(gKey, "$" + field);
@@ -457,6 +466,7 @@ public class SqlTranslator {
                     throw new SQLException("COUNT(DISTINCT ...) requires a column argument");
                 }
                 String field = extractFieldName(fn.getParameters().get(0), tableName, aliasName);
+                rejectNumericArrayIndex(field, "COUNT(DISTINCT)");
                 return new Document("$addToSet", "$" + field);
             }
             return new Document("$sum", 1);
@@ -468,6 +478,7 @@ public class SqlTranslator {
             throw new SQLException(fnName + "() requires a field argument");
         }
         String field = extractFieldName(fn.getParameters().get(0), tableName, aliasName);
+        rejectNumericArrayIndex(field, fnName + "()");
         String mongoOp = switch (fnName) {
             case "SUM" -> "$sum";
             case "AVG" -> "$avg";
@@ -721,8 +732,9 @@ public class SqlTranslator {
                 ? translateWhere(update.getWhere(), tableName, aliasName, params, paramCursor)
                 : new Document();
 
-        // Sample one matching document so string-encoded values (e.g. from grid editors) preserve original BSON types.
-        Document sampleDoc = coll.find(filter).first();
+        // Sample one matching document only when a String value needs existing BSON type preservation.
+        boolean needsSample = assignments.stream().anyMatch(a -> a.rawVal() instanceof String);
+        Document sampleDoc = needsSample ? coll.find(filter).first() : null;
 
         List<Bson> updateOps = new ArrayList<>();
         for (SetAssignment a : assignments) {
@@ -807,28 +819,74 @@ public class SqlTranslator {
         return Types.VARCHAR;
     }
 
+    private Bson buildSafeProjection(List<SelectItem<?>> items, String tableName, String aliasName) throws SQLException {
+        if (items == null || items.isEmpty() || containsWildcard(items)) {
+            return null;
+        }
+        List<String> fields = new ArrayList<>();
+        for (SelectItem<?> item : items) {
+            String field = extractFieldName(item.getExpression(), tableName, aliasName);
+            // Skip server-side projection when numeric array segments are present (e.g. MyProp.0.MyId).
+            if (hasNumericSegment(field)) {
+                return null;
+            }
+            fields.add(field);
+        }
+        // Skip server-side projection if any selected path is a prefix of another (avoids MongoDB path collision).
+        for (int i = 0; i < fields.size(); i++) {
+            String a = fields.get(i);
+            for (int j = 0; j < fields.size(); j++) {
+                if (i != j && fields.get(j).startsWith(a + ".")) {
+                    return null;
+                }
+            }
+        }
+        return Projections.include(fields);
+    }
+
     private List<MongoResultSetMetaData.ColumnMeta> buildSelectMeta(List<SelectItem<?>> items, List<Document> docs,
                                                                   String tableName, String aliasName) throws SQLException {
-        boolean selectAll = items == null || items.isEmpty() || containsWildcard(items);
+        if (items == null || items.isEmpty()) {
+            return buildWildcardMeta(docs, tableName, Set.of());
+        }
 
-        if (selectAll) {
-            Map<String, Integer> colTypes = BsonValueConverter.inferColumnTypes(docs);
-            List<MongoResultSetMetaData.ColumnMeta> metas = new ArrayList<>();
-            for (Map.Entry<String, Integer> entry : colTypes.entrySet()) {
-                int sqlType = entry.getValue();
-                metas.add(new MongoResultSetMetaData.ColumnMeta(
-                        entry.getKey(), entry.getKey(), tableName, sqlType, BsonValueConverter.inferSqlTypeName(sqlType)));
+        // Track explicitly selected top-level fields so "SELECT name, *" pins "name" first without duplicating it.
+        Set<String> explicitLabels = new HashSet<>();
+        for (SelectItem<?> item : items) {
+            Expression expr = item.getExpression();
+            if (!(expr instanceof AllColumns) && !(expr instanceof AllTableColumns)) {
+                String field = extractFieldName(expr, tableName, aliasName);
+                String label = item.getAlias() != null ? stripQuotes(item.getAlias().getName()) : field;
+                explicitLabels.add(label);
             }
-            return metas;
         }
 
         List<MongoResultSetMetaData.ColumnMeta> metas = new ArrayList<>();
         for (SelectItem<?> item : items) {
-            String field = extractFieldName(item.getExpression(), tableName, aliasName);
-            String label = item.getAlias() != null ? stripQuotes(item.getAlias().getName()) : field;
-            int sqlType = inferColumnType(docs, field);
+            Expression expr = item.getExpression();
+            if (expr instanceof AllColumns || expr instanceof AllTableColumns) {
+                metas.addAll(buildWildcardMeta(docs, tableName, explicitLabels));
+            } else {
+                String field = extractFieldName(expr, tableName, aliasName);
+                String label = item.getAlias() != null ? stripQuotes(item.getAlias().getName()) : field;
+                int sqlType = inferColumnType(docs, field);
+                metas.add(new MongoResultSetMetaData.ColumnMeta(
+                        field, label, tableName, sqlType, BsonValueConverter.inferSqlTypeName(sqlType)));
+            }
+        }
+        return metas;
+    }
+
+    private List<MongoResultSetMetaData.ColumnMeta> buildWildcardMeta(List<Document> docs, String tableName, Set<String> skipNames) {
+        Map<String, Integer> colTypes = BsonValueConverter.inferColumnTypes(docs);
+        List<MongoResultSetMetaData.ColumnMeta> metas = new ArrayList<>();
+        for (Map.Entry<String, Integer> entry : colTypes.entrySet()) {
+            if (skipNames.contains(entry.getKey())) {
+                continue;
+            }
+            int sqlType = entry.getValue();
             metas.add(new MongoResultSetMetaData.ColumnMeta(
-                    field, label, tableName, sqlType, BsonValueConverter.inferSqlTypeName(sqlType)));
+                    entry.getKey(), entry.getKey(), tableName, sqlType, BsonValueConverter.inferSqlTypeName(sqlType)));
         }
         return metas;
     }
@@ -905,6 +963,20 @@ public class SqlTranslator {
                 }
             }
             return inExpr.isNot() ? Filters.nin(field, values) : Filters.in(field, values);
+        }
+
+        if (expr instanceof BooleanValue bv) {
+            return bv.getValue() ? new Document() : Filters.in("_id", List.of());
+        }
+        if (expr instanceof Column col) {
+            String rawName = col.getColumnName();
+            if ("true".equalsIgnoreCase(rawName)) {
+                return new Document();
+            }
+            if ("false".equalsIgnoreCase(rawName)) {
+                return Filters.in("_id", List.of());
+            }
+            return Filters.eq(fieldResolver.resolve(col), Boolean.TRUE);
         }
 
         throw new SQLException("Unsupported filter expression: " + expr);
@@ -1028,6 +1100,153 @@ public class SqlTranslator {
             return cleaned.substring(tableName.length() + 1);
         }
         return cleaned;
+    }
+
+    /**
+     * Rewrites unquoted array bracket paths such as MyProp[0].MyId -> "MyProp.0.MyId"
+     * and MyProp[$].MyId / MyProp[*].MyId -> "MyProp.MyId" so JSQLParser accepts them
+     * and MongoDB executes them natively.
+     */
+    static String normalizeArrayBracketPaths(String sql) {
+        if (sql == null || sql.indexOf('[') < 0) {
+            return sql;
+        }
+        StringBuilder out = new StringBuilder(sql.length() + 16);
+        int n = sql.length();
+        int i = 0;
+        while (i < n) {
+            char c = sql.charAt(i);
+            // Skip line comments (-- ...)
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                while (i < n && sql.charAt(i) != '\n') {
+                    out.append(sql.charAt(i++));
+                }
+                continue;
+            }
+            // Skip block comments (/* ... */)
+            if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                out.append("/*");
+                i += 2;
+                while (i < n) {
+                    if (sql.charAt(i) == '*' && i + 1 < n && sql.charAt(i + 1) == '/') {
+                        out.append("*/");
+                        i += 2;
+                        break;
+                    }
+                    out.append(sql.charAt(i++));
+                }
+                continue;
+            }
+            // Copy quoted literals and identifiers untouched
+            if (c == '\'' || c == '"' || c == '`') {
+                char quote = c;
+                out.append(c);
+                i++;
+                while (i < n) {
+                    char q = sql.charAt(i);
+                    out.append(q);
+                    i++;
+                    if (q == quote) {
+                        if (quote == '\'' && i < n && sql.charAt(i) == '\'') {
+                            out.append('\'');
+                            i++;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (isIdentStart(c)) {
+                int start = i;
+                StringBuilder path = new StringBuilder();
+                boolean hadBracket = false;
+                int cursor = i;
+                while (cursor < n) {
+                    int segStart = cursor;
+                    while (cursor < n && isIdentPart(sql.charAt(cursor))) {
+                        cursor++;
+                    }
+                    if (cursor == segStart) {
+                        break;
+                    }
+                    if (!path.isEmpty()) {
+                        path.append('.');
+                    }
+                    path.append(sql, segStart, cursor);
+
+                    while (cursor < n && sql.charAt(cursor) == '[') {
+                        int close = sql.indexOf(']', cursor + 1);
+                        if (close < 0) {
+                            break;
+                        }
+                        String inside = sql.substring(cursor + 1, close).trim();
+                        if (inside.isEmpty() || "$".equals(inside) || "*".equals(inside)) {
+                            hadBracket = true;
+                            cursor = close + 1;
+                        } else if (isAllDigits(inside)) {
+                            hadBracket = true;
+                            path.append('.').append(inside);
+                            cursor = close + 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if (cursor + 1 < n && sql.charAt(cursor) == '.' && isIdentStart(sql.charAt(cursor + 1))) {
+                        cursor++;
+                    } else {
+                        break;
+                    }
+                }
+                if (hadBracket) {
+                    out.append('"').append(path).append('"');
+                } else {
+                    out.append(sql, start, cursor);
+                }
+                i = cursor;
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static boolean isIdentStart(char c) {
+        return Character.isLetter(c) || c == '_';
+    }
+
+    private static boolean isIdentPart(char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
+    }
+
+    private static boolean hasNumericSegment(String field) {
+        for (String segment : field.split("\\.")) {
+            if (isAllDigits(segment)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void rejectNumericArrayIndex(String field, String context) throws SQLException {
+        if (hasNumericSegment(field)) {
+            throw new SQLException("Numeric array index path '" + field + "' is not supported in " + context);
+        }
+    }
+
+    private static boolean isAllDigits(String s) {
+        if (s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String stripQuotes(String s) {

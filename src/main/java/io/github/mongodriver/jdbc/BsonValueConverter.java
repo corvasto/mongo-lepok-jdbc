@@ -53,7 +53,8 @@ public final class BsonValueConverter {
     }
 
     /**
-     * Extracts a value from a Document by literal key first, falling back to dot notation (e.g. "address.city").
+     * Extracts a value from a Document by literal key first, falling back to dot notation
+     * (including array indices like "MyProp.0.MyId" and array projections like "MyProp.MyId").
      */
     public static Object getByPath(Document doc, String path) {
         if (doc == null || path == null) {
@@ -63,15 +64,52 @@ public final class BsonValueConverter {
             return doc.get(path);
         }
         String[] parts = path.split("\\.");
-        Object current = doc;
-        for (String part : parts) {
-            if (current instanceof Document d) {
-                current = d.get(part);
-            } else {
+        return getByPathParts(doc, parts, 0);
+    }
+
+    private static Object getByPathParts(Object current, String[] parts, int idx) {
+        if (current == null) {
+            return null;
+        }
+        if (idx >= parts.length) {
+            return current;
+        }
+        String part = parts[idx];
+        if (current instanceof Document d) {
+            return getByPathParts(d.get(part), parts, idx + 1);
+        }
+        if (current instanceof List<?> list) {
+            Integer arrayIdx = parseNonNegativeIntOrNull(part);
+            if (arrayIdx != null) {
+                return arrayIdx < list.size() ? getByPathParts(list.get(arrayIdx), parts, idx + 1) : null;
+            }
+            List<Object> projected = new ArrayList<>();
+            for (Object elem : list) {
+                Object val = getByPathParts(elem, parts, idx);
+                if (val != null) {
+                    projected.add(val);
+                }
+            }
+            return projected.isEmpty() ? null : projected;
+        }
+        return null;
+    }
+
+    private static Integer parseNonNegativeIntOrNull(String s) {
+        if (s == null || s.isEmpty()) {
+            return null;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
                 return null;
             }
         }
-        return current;
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     /**

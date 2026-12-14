@@ -21,8 +21,8 @@ Built-in MongoDB support in DBeaver is only available in the paid PRO/Enterprise
 
 | Feature / Clause | Status | Notes |
 | --- | :---: | --- |
-| `SELECT` & projections | ✅ | Supports `*`, table aliases, column aliases, and nested dot-notation (`address.city`, `"address.city"`) |
-| `WHERE` filters | ✅ | `=`, `!=`, `<>`, `>`, `>=`, `<`, `<=`, `AND`, `OR`, `NOT`, `IN`, `NOT IN`, `LIKE`, `NOT LIKE`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN` |
+| `SELECT` & projections | ✅ | Supports `*`, mixed `MyField, *`, table/column aliases, nested dot-notation (`address.city`), and array paths (`MyProp[0].MyId`, `MyProp[$].MyId`, `MyProp.MyId`) |
+| `WHERE` filters | ✅ | `=`, `!=`, `<>`, `>`, `>=`, `<`, `<=`, `AND`, `OR`, `NOT`, bare booleans (`WHERE active`), `IN`, `NOT IN`, `LIKE`, `NOT LIKE`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN` |
 | `ORDER BY` | ✅ | Ascending (`ASC`) and descending (`DESC`), including nested fields and aggregate aliases |
 | `TOP`, `LIMIT`, `OFFSET`, `FETCH` | ✅ | Supports `TOP N`, `TOP (N)`, `LIMIT ... OFFSET ...`, and `OFFSET ... ROWS FETCH FIRST/NEXT ... ROWS ONLY` (cannot mix `TOP`/`LIMIT`/`FETCH` in one query) |
 | `DISTINCT` | ✅ | Explicit columns including nested paths (`SELECT DISTINCT address.city ...`) |
@@ -38,6 +38,7 @@ Built-in MongoDB support in DBeaver is only available in the paid PRO/Enterprise
 | `UPDATE` / `DELETE` with `LIMIT` or `JOIN` | ❌ | Rejected with `SQLException` |
 | `TOP ... PERCENT` | ❌ | Rejected with `SQLException` |
 | `HAVING` / `ORDER BY` on `COUNT(DISTINCT ...)` | ❌ | Rejected with `SQLException` |
+| Numeric array index (`MyProp[0].MyId`) in `GROUP BY` / `DISTINCT` | ❌ | MongoDB `$group` does not support numeric array index expressions (works in `SELECT`, `WHERE`, `ORDER BY`, and `UPDATE SET`) |
 | DDL (`CREATE`, `ALTER`, `DROP`) & Transactions | ❌ | Auto-commit only; DDL statements are not supported |
 
 ## Building / Downloading
@@ -83,6 +84,13 @@ WHERE name LIKE 'A%'
   AND address.city IN ('Jakarta', 'Bandung')
   AND age BETWEEN 20 AND 40
   AND deleted_at IS NULL;
+
+-- Querying arrays of objects (any element or specific index, plus mixing columns with *)
+SELECT MyProp[0].MyId AS first_id, MyProp[$].MyId AS all_ids, *
+FROM orders
+WHERE MyProp[$].MyId = '2xyz';
+-- Or match a specific element index:
+-- WHERE MyProp[0].MyId = '1abc'
 
 -- DISTINCT on nested fields
 SELECT DISTINCT address.city

@@ -517,4 +517,86 @@ class MongoJdbcDriverTest {
         assertNotNull(updatedLegacy);
         assertEquals("legacy-updated", updatedLegacy.getString("status"));
     }
+
+    @Test
+    void queryAndProjectArrayOfObjectsWithBracketAndDotNotation() throws Exception {
+        MongoCollection<Document> items = rawClient.getDatabase("testdb").getCollection("items");
+        items.drop();
+        items.insertMany(List.of(
+                new Document("_id", new ObjectId("65f1a2b3c4d5e6f7a8b9c010"))
+                        .append("label", "order-1")
+                        .append("MyProp", List.of(
+                                new Document("MyId", "1abc").append("qty", 2),
+                                new Document("MyId", "2xyz").append("qty", 5)
+                        )),
+                new Document("_id", new ObjectId("65f1a2b3c4d5e6f7a8b9c011"))
+                        .append("label", "order-2")
+                        .append("MyProp", List.of(
+                                new Document("MyId", "9zzz").append("qty", 1)
+                        ))
+        ));
+
+        try (Connection conn = DriverManager.getConnection(jdbcUrl);
+             Statement st = conn.createStatement()) {
+
+            // Any element in array: MyProp[$].MyId and MyProp.MyId
+            try (ResultSet rs = st.executeQuery(
+                    "-- don't break comment\n" +
+                            "SELECT label, MyProp, MyProp[0].MyId AS first_id, MyProp[$].MyId AS all_ids " +
+                            "FROM items WHERE MyProp[$].MyId = '2xyz'")) {
+                assertTrue(rs.next());
+                assertEquals("order-1", rs.getString("label"));
+                assertEquals("1abc", rs.getString("first_id"));
+                assertEquals("[\"1abc\",\"2xyz\"]", rs.getString("all_ids").replace(" ", ""));
+                assertTrue(rs.getString("MyProp").contains("2xyz"));
+                assertFalse(rs.next());
+            }
+
+            // Specific index in array: MyProp[0].MyId
+            try (ResultSet rs = st.executeQuery("SELECT label FROM items WHERE MyProp[0].MyId = '1abc'")) {
+                assertTrue(rs.next());
+                assertEquals("order-1", rs.getString("label"));
+                assertFalse(rs.next());
+            }
+
+            // Index mismatch returns no rows
+            try (ResultSet rs = st.executeQuery("SELECT label FROM items WHERE MyProp[0].MyId = '2xyz'")) {
+                assertFalse(rs.next());
+            }
+
+            // Mixed explicit column + wildcard ("SELECT MyField, * FROM ...")
+            try (ResultSet rs = st.executeQuery("SELECT MyProp[0].MyId AS first_id, * FROM items WHERE label = 'order-1'")) {
+                assertTrue(rs.next());
+                assertEquals("first_id", rs.getMetaData().getColumnLabel(1));
+                assertEquals("1abc", rs.getString(1));
+                assertEquals("order-1", rs.getString("label"));
+                assertTrue(rs.getString("MyProp").contains("2xyz"));
+            }
+
+            // Bare boolean column predicate ("WHERE active" and "WHERE NOT active")
+            try (ResultSet rs = st.executeQuery("SELECT name FROM users WHERE active ORDER BY name ASC")) {
+                assertTrue(rs.next());
+                assertEquals("Alice", rs.getString("name"));
+                assertTrue(rs.next());
+                assertEquals("Charlie", rs.getString("name"));
+                assertFalse(rs.next());
+            }
+            try (ResultSet rs = st.executeQuery("SELECT name FROM users WHERE NOT active")) {
+                assertTrue(rs.next());
+                assertEquals("Bob", rs.getString("name"));
+                assertFalse(rs.next());
+            }
+
+            // Numeric array index paths are rejected in GROUP BY / DISTINCT
+            assertThrows(SQLException.class, () -> st.executeQuery("SELECT DISTINCT MyProp[0].MyId FROM items"));
+            assertThrows(SQLException.class, () -> st.executeQuery("SELECT MyProp[0].MyId, COUNT(*) FROM items GROUP BY MyProp[0].MyId"));
+
+            // Update a specific element inside array of objects
+            assertEquals(1, st.executeUpdate("UPDATE items SET MyProp[1].MyId = '2updated' WHERE MyProp[0].MyId = '1abc'"));
+            try (ResultSet rs = st.executeQuery("SELECT MyProp[1].MyId AS second_id FROM items WHERE label = 'order-1'")) {
+                assertTrue(rs.next());
+                assertEquals("2updated", rs.getString("second_id"));
+            }
+        }
+    }
 }
