@@ -533,7 +533,13 @@ class MongoJdbcDriverTest {
                         .append("label", "order-2")
                         .append("MyProp", List.of(
                                 new Document("MyId", "9zzz").append("qty", 1)
-                        ))
+                        )),
+                new Document("_id", new ObjectId("65f1a2b3c4d5e6f7a8b9c012"))
+                        .append("label", "order-empty")
+                        .append("MyProp", List.of()),
+                new Document("_id", new ObjectId("65f1a2b3c4d5e6f7a8b9c013"))
+                        .append("label", "order-null")
+                        .append("MyProp", null)
         ));
 
         try (Connection conn = DriverManager.getConnection(jdbcUrl);
@@ -586,6 +592,28 @@ class MongoJdbcDriverTest {
                 assertEquals("Bob", rs.getString("name"));
                 assertFalse(rs.next());
             }
+
+            // Empty array filtering: = '[]', <> '[]', and MyProp[0] IS NOT NULL
+            try (ResultSet rs = st.executeQuery("SELECT label FROM items WHERE MyProp = '[]'")) {
+                assertTrue(rs.next());
+                assertEquals("order-empty", rs.getString("label"));
+                assertFalse(rs.next());
+            }
+            List<String> nonEmptyLabels = new ArrayList<>();
+            try (ResultSet rs = st.executeQuery("SELECT label FROM items WHERE MyProp <> '[]' ORDER BY label ASC")) {
+                while (rs.next()) {
+                    nonEmptyLabels.add(rs.getString("label"));
+                }
+            }
+            assertEquals(List.of("order-1", "order-2"), nonEmptyLabels);
+
+            List<String> hasFirstElem = new ArrayList<>();
+            try (ResultSet rs = st.executeQuery("SELECT label FROM items WHERE MyProp[0] IS NOT NULL ORDER BY label ASC")) {
+                while (rs.next()) {
+                    hasFirstElem.add(rs.getString("label"));
+                }
+            }
+            assertEquals(List.of("order-1", "order-2"), hasFirstElem);
 
             // Numeric array index paths are rejected in GROUP BY / DISTINCT
             assertThrows(SQLException.class, () -> st.executeQuery("SELECT DISTINCT MyProp[0].MyId FROM items"));

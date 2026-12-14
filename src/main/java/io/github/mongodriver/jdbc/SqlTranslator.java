@@ -1013,12 +1013,24 @@ public class SqlTranslator {
         Object val = BsonValueConverter.toMongoQueryValue(field, evaluateLiteral(right, params, paramCursor));
 
         if (cmp instanceof EqualsTo) {
+            if ("[]".equals(val)) {
+                return Filters.or(Filters.eq(field, List.of()), Filters.eq(field, "[]"));
+            }
+            if ("{}".equals(val)) {
+                return Filters.or(Filters.eq(field, new Document()), Filters.eq(field, "{}"));
+            }
             if (BsonValueConverter.isUuidString(val)) {
                 return Filters.in(field, BsonValueConverter.uuidQueryCandidates((String) val));
             }
             return Filters.eq(field, val);
         }
         if (cmp instanceof NotEqualsTo) {
+            if ("[]".equals(val)) {
+                return Filters.and(Filters.ne(field, null), Filters.ne(field, List.of()), Filters.ne(field, "[]"));
+            }
+            if ("{}".equals(val)) {
+                return Filters.and(Filters.ne(field, null), Filters.ne(field, new Document()), Filters.ne(field, "{}"));
+            }
             if (BsonValueConverter.isUuidString(val)) {
                 return Filters.nin(field, BsonValueConverter.uuidQueryCandidates((String) val));
             }

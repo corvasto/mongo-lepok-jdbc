@@ -45,7 +45,7 @@ public class MongoJdbcDriver implements Driver {
             }
         } catch (Exception ignored) {
         }
-        return "1.0.2";
+        return "1.0.3";
     }
 
     private static int parseVersionPart(String version, int index) {

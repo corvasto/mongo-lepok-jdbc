@@ -24,6 +24,7 @@ import java.sql.Struct;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * JDBC Connection backed by a MongoClient.
@@ -35,7 +36,7 @@ public class MongoConnection implements Connection {
     private final SqlTranslator translator;
     private final boolean requireWhere;
     private volatile String currentDatabase;
-    private volatile boolean closed = false;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile boolean readOnly = false;
 
     public MongoConnection(MongoClient client, String url, String defaultDatabase) {
@@ -154,7 +155,7 @@ public class MongoConnection implements Connection {
         if (timeout < 0) {
             throw new SQLException("Timeout must be >= 0");
         }
-        if (closed) {
+        if (closed.get()) {
             return false;
         }
         try {
@@ -167,19 +168,18 @@ public class MongoConnection implements Connection {
 
     @Override
     public void close() throws SQLException {
-        if (!closed) {
-            closed = true;
+        if (closed.compareAndSet(false, true)) {
             client.close();
         }
     }
 
     @Override
     public boolean isClosed() {
-        return closed;
+        return closed.get();
     }
 
     private void checkOpen() throws SQLException {
-        if (closed) {
+        if (closed.get()) {
             throw new SQLException("Connection is closed");
         }
     }
