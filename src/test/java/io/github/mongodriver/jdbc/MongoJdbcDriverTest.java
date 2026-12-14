@@ -5,7 +5,9 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import de.bwaldvogel.mongo.MongoServer;
 import de.bwaldvogel.mongo.backend.memory.MemoryBackend;
+import org.bson.BsonBinarySubType;
 import org.bson.Document;
+import org.bson.types.Binary;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -20,7 +22,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Date;
 import java.util.List;
 import java.util.Properties;
 
@@ -432,5 +437,84 @@ class MongoJdbcDriverTest {
                 "Error connecting to mongodb+srv://admin:***@cluster0.example.net/db",
                 MongoJdbcDriver.redactCredentials("Error connecting to mongodb+srv://admin:s3cr3t@cluster0.example.net/db"));
         assertEquals("^a.*b$", BsonValueConverter.sqlLikeToRegex("a%%%%b"));
+    }
+
+    @Test
+    void uuidBinaryAndNestedExtendedJsonDisplayFilterAndInlineUpdate() throws Exception {
+        String expectedUuid = "379a0f6a-b9b7-4aee-a817-111d8036ca4e";
+        byte[] uuidBytes = Base64.getDecoder().decode("N5oParm3Su6oFxEdgDbKTg==");
+        Binary uuidBin = new Binary(BsonBinarySubType.UUID_STANDARD, uuidBytes);
+        Date requestedAt = Date.from(Instant.parse("2024-10-02T01:16:47.725Z"));
+
+        MongoCollection<Document> orders = rawClient.getDatabase("testdb").getCollection("orders");
+        orders.drop();
+        orders.insertOne(new Document("_id", uuidBin)
+                .append("status", "pending")
+                .append("payload", new Document("MyId", uuidBin)
+                        .append("RequestedAt", requestedAt)
+                        .append("note", "initial")));
+
+        try (Connection conn = DriverManager.getConnection(jdbcUrl)) {
+            // 1. Display: _id shows as readable UUID (not Binary@...) and nested JSON is human-readable
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT _id, payload FROM orders WHERE _id = '" + expectedUuid + "'")) {
+                assertTrue(rs.next());
+                assertEquals(expectedUuid, rs.getString("_id"));
+                String json = rs.getString("payload");
+                assertTrue(json.contains(expectedUuid));
+                assertTrue(json.contains("2024-10-02T01:16:47.725Z"));
+                assertFalse(json.contains("$binary"));
+                assertFalse(json.contains("$date"));
+            }
+
+            // 2. Filter by nested UUID and ISO date string
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT status FROM orders WHERE payload.MyId = '" + expectedUuid + "' " +
+                                 "AND payload.RequestedAt >= '2024-10-02T00:00:00Z'")) {
+                assertTrue(rs.next());
+                assertEquals("pending", rs.getString("status"));
+            }
+
+            // 3. Inline DBeaver-style UPDATE on UUID _id editing nested JSON preserves Binary UUID & Date types
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE orders SET \"payload\" = ? WHERE \"_id\" = ?")) {
+                ps.setString(1, "{\"MyId\": \"" + expectedUuid + "\", \"RequestedAt\": \"2024-10-02T01:16:47.725Z\", \"note\": \"updated\"}");
+                ps.setString(2, expectedUuid);
+                assertEquals(1, ps.executeUpdate());
+            }
+        }
+
+        Document updated = orders.find(new Document("_id", uuidBin)).first();
+        assertNotNull(updated);
+        Document payload = updated.get("payload", Document.class);
+        assertEquals("updated", payload.getString("note"));
+        assertInstanceOf(Binary.class, payload.get("MyId"));
+        assertEquals(BsonBinarySubType.UUID_STANDARD.getValue(), payload.get("MyId", Binary.class).getType());
+        assertArrayEquals(uuidBytes, payload.get("MyId", Binary.class).getData());
+        assertInstanceOf(Date.class, payload.get("RequestedAt"));
+        assertEquals(requestedAt, payload.getDate("RequestedAt"));
+
+        // 4. UUID_LEGACY (subtype 03) display, filter, and subtype preservation on update
+        String legacyUuid = "11223344-5566-7788-99aa-bbccddeeff00";
+        Binary legacyBin = BsonValueConverter.uuidToBinary(legacyUuid, BsonBinarySubType.UUID_LEGACY);
+        orders.insertOne(new Document("_id", legacyBin).append("status", "legacy"));
+
+        try (Connection conn = DriverManager.getConnection(jdbcUrl)) {
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT _id, status FROM orders WHERE _id = '" + legacyUuid + "'")) {
+                assertTrue(rs.next());
+                assertEquals(legacyUuid, rs.getString("_id"));
+                assertEquals("legacy", rs.getString("status"));
+            }
+            try (PreparedStatement ps = conn.prepareStatement("UPDATE orders SET status = ? WHERE _id = ?")) {
+                ps.setString(1, "legacy-updated");
+                ps.setString(2, legacyUuid);
+                assertEquals(1, ps.executeUpdate());
+            }
+        }
+        Document updatedLegacy = orders.find(new Document("_id", legacyBin)).first();
+        assertNotNull(updatedLegacy);
+        assertEquals("legacy-updated", updatedLegacy.getString("status"));
     }
 }

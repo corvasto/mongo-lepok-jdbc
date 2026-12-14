@@ -897,7 +897,12 @@ public class SqlTranslator {
             }
             List<Object> values = new ArrayList<>();
             for (Expression item : list) {
-                values.add(BsonValueConverter.toMongoQueryValue(field, evaluateLiteral(item, params, paramCursor)));
+                Object val = BsonValueConverter.toMongoQueryValue(field, evaluateLiteral(item, params, paramCursor));
+                if (BsonValueConverter.isUuidString(val)) {
+                    values.addAll(BsonValueConverter.uuidQueryCandidates((String) val));
+                } else {
+                    values.add(val);
+                }
             }
             return inExpr.isNot() ? Filters.nin(field, values) : Filters.in(field, values);
         }
@@ -935,8 +940,18 @@ public class SqlTranslator {
         String field = fieldResolver.resolve(left);
         Object val = BsonValueConverter.toMongoQueryValue(field, evaluateLiteral(right, params, paramCursor));
 
-        if (cmp instanceof EqualsTo) return Filters.eq(field, val);
-        if (cmp instanceof NotEqualsTo) return Filters.ne(field, val);
+        if (cmp instanceof EqualsTo) {
+            if (BsonValueConverter.isUuidString(val)) {
+                return Filters.in(field, BsonValueConverter.uuidQueryCandidates((String) val));
+            }
+            return Filters.eq(field, val);
+        }
+        if (cmp instanceof NotEqualsTo) {
+            if (BsonValueConverter.isUuidString(val)) {
+                return Filters.nin(field, BsonValueConverter.uuidQueryCandidates((String) val));
+            }
+            return Filters.ne(field, val);
+        }
         if (cmp instanceof GreaterThan) return flipped ? Filters.lt(field, val) : Filters.gt(field, val);
         if (cmp instanceof GreaterThanEquals) return flipped ? Filters.lte(field, val) : Filters.gte(field, val);
         if (cmp instanceof MinorThan) return flipped ? Filters.gt(field, val) : Filters.lt(field, val);

@@ -6,7 +6,7 @@
 
     <groupId>io.github.mongodriver</groupId>
     <artifactId>mongo-lepok-jdbc</artifactId>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
     <packaging>jar</packaging>
 
     <name>mongo-lepok-jdbc</name>
